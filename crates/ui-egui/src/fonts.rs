@@ -82,7 +82,118 @@ pub fn ui_fonts(lang: Lang) -> UiFonts<'static> {
         Some(locale) => fonts.os_locale(&locale),
         None => fonts,
     };
-    if system_fonts_off { fonts.on_demand(Arc::new(NoCandidates)) } else { fonts.on_demand(Arc::new(SystemCandidates)) }
+    if system_fonts_off {
+        fonts.on_demand(Arc::new(NoCandidates))
+    } else if cfg!(target_os = "android") {
+        fonts.on_demand(Arc::new(android::AndroidCandidates))
+    } else {
+        fonts.on_demand(Arc::new(SystemCandidates))
+    }
+}
+
+/// DexPdfCraft fork: the interface's fallback faces on Android. The framework's font folders know
+/// no Android ones (its catalog treats Android as a system without installed fonts), but Android
+/// keeps every system face directly in `/system/fonts`, with no fontconfig: its Noto families and
+/// the older CJK fallback. They are looked up there by file name, per script.
+mod android {
+    use std::path::{Path, PathBuf};
+
+    use craft::i18n::Han;
+    use craft::ui::fonts::{FontCandidates, SystemCandidates};
+
+    /// Where Android keeps its system faces.
+    const ANDROID_FONTS: &str = "/system/fonts";
+
+    /// At most this many files per script (the loader reads only a few of them anyway).
+    const MAX_FILES: usize = 8;
+
+    pub(super) struct AndroidCandidates;
+
+    impl FontCandidates for AndroidCandidates {
+        fn files(&self, script: &str, han: Option<Han>) -> Vec<PathBuf> {
+            files_in(Path::new(ANDROID_FONTS), script, han)
+        }
+
+        fn covers(&self, data: &[u8], c: char) -> Option<u32> {
+            SystemCandidates.covers(data, c)
+        }
+    }
+
+    /// The file name words that name `script`'s Android faces: the CJK collections for Han, kana,
+    /// hangul and bopomofo (their regional order is in the collection itself), the script's English
+    /// name otherwise (`NotoNaskhArabic`, `NotoSansThai`).
+    fn words(script: &str) -> &'static [&'static str] {
+        match script {
+            "Hani" | "Kana" | "Hang" | "Bopo" => &["CJK", "DroidSansFallback"],
+            "Arab" => &["Arabic"],
+            "Armn" => &["Armenian"],
+            "Beng" => &["Bengali"],
+            "Deva" => &["Devanagari"],
+            "Ethi" => &["Ethiopic"],
+            "Geor" => &["Georgian"],
+            "Gujr" => &["Gujarati"],
+            "Guru" => &["Gurmukhi"],
+            "Hebr" => &["Hebrew"],
+            "Khmr" => &["Khmer"],
+            "Knda" => &["Kannada"],
+            "Laoo" => &["Lao"],
+            "Mlym" => &["Malayalam"],
+            "Mymr" => &["Myanmar"],
+            "Orya" => &["Oriya"],
+            "Sinh" => &["Sinhala"],
+            "Taml" => &["Tamil"],
+            "Telu" => &["Telugu"],
+            "Thai" => &["Thai"],
+            "Tibt" => &["Tibetan"],
+            _ => &[],
+        }
+    }
+
+    /// The faces in `dir` for `script`: regular weights first, sans before serif, then by name.
+    pub(super) fn files_in(dir: &Path, script: &str, _han: Option<Han>) -> Vec<PathBuf> {
+        let words = words(script);
+        if words.is_empty() {
+            return Vec::new();
+        }
+        let Ok(entries) = std::fs::read_dir(dir) else { return Vec::new() };
+        let mut files: Vec<PathBuf> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let font = [".ttf", ".otf", ".ttc"].iter().any(|ext| name.to_ascii_lowercase().ends_with(ext));
+                font && words.iter().any(|w| name.contains(w))
+            })
+            .collect();
+        let rank = |p: &PathBuf| {
+            let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            (!name.contains("Regular"), name.contains("Serif"), name)
+        };
+        files.sort_by_key(rank);
+        files.truncate(MAX_FILES);
+        files
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn android_faces_are_found_by_script() {
+            let dir = std::env::temp_dir().join(format!("pdfcraft-android-fonts-{}", std::process::id()));
+            let _ = std::fs::create_dir_all(&dir);
+            for name in ["NotoNaskhArabic-Bold.ttf", "NotoNaskhArabic-Regular.ttf", "NotoSerifCJK-Regular.ttc", "NotoSansCJK-Regular.ttc", "Roboto-Regular.ttf"] {
+                let _ = std::fs::write(dir.join(name), b"");
+            }
+            let arabic = files_in(&dir, "Arab", None);
+            assert_eq!(arabic.first().and_then(|p| p.file_name()), Some(std::ffi::OsStr::new("NotoNaskhArabic-Regular.ttf")));
+            assert_eq!(arabic.len(), 2);
+            let han = files_in(&dir, "Hani", None);
+            assert_eq!(han.first().and_then(|p| p.file_name()), Some(std::ffi::OsStr::new("NotoSansCJK-Regular.ttc")));
+            assert!(files_in(&dir, "Latn", None).is_empty());
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
 
 const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
